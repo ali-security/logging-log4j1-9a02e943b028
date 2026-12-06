@@ -1,0 +1,111 @@
+name: seal-build
+
+# Upstream log4j 1.2.x has no GitHub Actions CI; this workflow reproduces the
+# project's own Maven build (`mvn verify`), whose test phase runs the Ant
+# regression suite (tests/build.xml target `runAll`) via maven-antrun-plugin.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Single tests/build.xml target to run instead of runAll (e.g. SocketServer)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_VERSION: 3.6.3
+      ZULU7: zulu7.56.0.11-ca-jdk7.0.352-linux_x64
+    steps:
+      - uses: actions/checkout@v4
+
+      # actions/setup-java's zulu index no longer serves Java 7, so fetch the
+      # last Zulu 7 build from Azul's CDN and install it as a local JDK file.
+      - name: Cache Zulu JDK 7 archive
+        uses: actions/cache@v4
+        with:
+          path: ~/jdk-dist
+          key: ${{ env.ZULU7 }}
+
+      - name: Download Zulu JDK 7
+        run: |
+          if [ ! -f "$HOME/jdk-dist/$ZULU7.tar.gz" ]; then
+            mkdir -p "$HOME/jdk-dist"
+            curl -fsSL -o "$HOME/jdk-dist/$ZULU7.tar.gz" "https://cdn.azul.com/zulu/bin/$ZULU7.tar.gz"
+          fi
+          echo "JDK7_FILE=$HOME/jdk-dist/$ZULU7.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 7
+        uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: ${{ env.JDK7_FILE }}
+          java-version: "7.0.352"
+          architecture: x64
+          cache: maven
+
+      - name: Cache Maven distribution
+        id: maven-dist
+        uses: actions/cache@v4
+        with:
+          path: ~/maven-dist
+          key: maven-dist-${{ env.MAVEN_VERSION }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        run: |
+          if [ ! -x "$HOME/maven-dist/apache-maven-$MAVEN_VERSION/bin/mvn" ]; then
+            mkdir -p "$HOME/maven-dist"
+            curl -fsSL "https://archive.apache.org/dist/maven/maven-3/$MAVEN_VERSION/binaries/apache-maven-$MAVEN_VERSION-bin.tar.gz" \
+              | tar -xz -C "$HOME/maven-dist"
+          fi
+          echo "$HOME/maven-dist/apache-maven-$MAVEN_VERSION/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain
+        run: |
+          java -version
+          mvn -version
+
+      - name: Build and test
+        env:
+          MAVEN_OPTS: -Dhttps.protocols=TLSv1.2
+        run: |
+          set -o pipefail
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B clean verify -Dmaven.site.skip=true -Dlog4j.tests.target=${{ inputs.test-filter }} 2>&1 | tee build.log
+          else
+            mvn -B clean verify -Dmaven.site.skip=true 2>&1 | tee build.log
+          fi
+
+      - name: Test summary and skip report
+        if: always() && hashFiles('build.log') != ''
+        run: |
+          echo "==================== Test results (Ant junit, tests/build.xml) ===================="
+          awk '/\[junit\] (Running|Tests run:)/' build.log
+          # Each suite prints "Tests run:" twice (printsummary + plain formatter);
+          # count only the line right after "Running <suite>".
+          awk '/\[junit\] Running / { want = 1; next }
+               want && /\[junit\] Tests run:/ {
+                 want = 0;
+                 gsub(",", "");
+                 for (i = 1; i <= NF; i++) {
+                   if ($i == "run:") r += $(i+1);
+                   if ($i == "Failures:") f += $(i+1);
+                   if ($i == "Errors:") e += $(i+1);
+                 }
+                 s++
+               }
+               END { printf "TOTAL: %d test suites, Tests run: %d, Failures: %d, Errors: %d, Passed: %d\n", s, r, f, e, r - f - e }' build.log
+          echo "==================== Not run by the upstream suite ===================="
+          echo "SKIPPED (maven-surefire-plugin): pom.xml sets <skip>true</skip>; upstream runs the same tests through Ant target runAll instead."
+          echo "NOT RUN (DRFA, RFA, ERFA, Syslog, Socket): defined in tests/build.xml but not part of upstream's runAll/regression target."
+          echo "NOT RUN (NTEventLogAppender): Windows-only target (if=is-windows) needing the native NTEventLogAppender DLL; not part of runAll."
+          echo "DISABLED (ErrorHandlerTestCase.test2): order-dependent; property-configured FallbackErrorHandler never writes output/temp, passed only when test1 ran first."
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
